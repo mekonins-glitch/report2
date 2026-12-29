@@ -48,6 +48,13 @@ FIELDS = {
     "odometer": ("Odometer at fill (km)", int, False),
 }
 
+# daily text notes: column name -> label
+NOTES = {
+    "problems": "ያጋጠሙ ችግሮች",
+    "actions": "የተወሰዱ እርምጃዎች",
+    "next_steps": "የቀጣይ እርምጃ",
+}
+
 # Totals from the "Dec 21 - Dec 27, 2026" sheet, used as "Last Week" until daily data exists.
 # Check Bote revenue. Fill hour_meter / odometer with the latest readings (None = unknown).
 BASELINE_WEEK = date(2026, 12, 21)
@@ -72,6 +79,11 @@ def connect():
     if "locked" not in [c[1] for c in con.execute("PRAGMA table_info(daily)")]:
         with con:
             con.execute("ALTER TABLE daily ADD COLUMN locked INTEGER NOT NULL DEFAULT 1")
+    existing = [c[1] for c in con.execute("PRAGMA table_info(daily)")]
+    for column in NOTES:
+        if column not in existing:
+            with con:
+                con.execute(f"ALTER TABLE daily ADD COLUMN {column} TEXT")
     return con
 
 
@@ -251,6 +263,13 @@ def submission_status(df: pd.DataFrame, start: date) -> pd.DataFrame:
         index=STATIONS, columns=[d.strftime("%a %d-%b") for d in days])
 
 
+def notes_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Reports that have at least one note, oldest first."""
+    t = df[["day", "station", "manager", *NOTES]].fillna({k: "" for k in NOTES})
+    t = t[(t[list(NOTES)] != "").any(axis=1)].sort_values(["day", "station"])
+    return t.rename(columns={"day": "ቀን", "station": "ጣቢያ", "manager": "ኃላፊ", **NOTES})
+
+
 def to_excel(tables: dict, status: pd.DataFrame, daily: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xl:
@@ -259,11 +278,13 @@ def to_excel(tables: dict, status: pd.DataFrame, daily: pd.DataFrame) -> bytes:
         status.apply(lambda c: c.str.split(" ", n=1).str[1]).to_excel(xl, sheet_name="Who reported")
         daily.assign(locked=daily.locked.map({1: "Closed", 0: "Open"})).rename(
             columns={"locked": "status"}).sort_values(["day", "station"]).to_excel(xl, sheet_name="Daily data", index=False)
+        notes_table(daily).to_excel(xl, sheet_name="ችግሮችና እርምጃዎች", index=False)
         for ws in xl.book.worksheets:
             for col in ws.columns:
                 ws.column_dimensions[col[0].column_letter].width = 20
             for row in ws.iter_rows():
                 for cell in row:
+                    cell.alignment = cell.alignment.copy(wrap_text=True, vertical="top")
                     if isinstance(cell.value, str) and cell.value.startswith("="):
                         cell.data_type = "s"  # typed text must never run as a formula
     return buf.getvalue()
@@ -389,6 +410,11 @@ def entry_page(station: str, name: str, is_admin: bool):
             values[key] = cols[n % 2].number_input(
                 label + (" *" if required else ""), min_value=kind(0), value=default,
                 step=kind(1), disabled=read_only, key=f"{station}-{day}-{version}-{key}")
+        notes = {}
+        for column, label in NOTES.items():
+            text = "" if old is None or pd.isna(old[column]) else old[column]
+            notes[column] = st.text_area(label, text, disabled=read_only,
+                                         key=f"{station}-{day}-{version}-{column}")
         remarks = st.text_area("Remarks", "" if old is None else old.remarks,
                                disabled=read_only, key=f"{station}-{day}-{version}-remarks")
         submitted = st.form_submit_button("Submit report", type="primary", disabled=read_only)
@@ -407,6 +433,7 @@ def entry_page(station: str, name: str, is_admin: bool):
                 st.error(e)
         elif save({"station": station, "day": day.isoformat(), **values,
                    "manager": manager, "remarks": remarks.strip(),
+                   **{k: v.strip() for k, v in notes.items()},
                    "saved_at": datetime.now(timezone.utc).isoformat()}, is_admin):
             st.session_state.flash = f"Submitted {station} for {day:%d %b %Y}. It is now closed."
             st.rerun()
@@ -467,6 +494,12 @@ def report_page():
         st.dataframe(table)
 
     week = df[(df.day >= start) & (df.day <= start + timedelta(6))]
+    st.subheader("ችግሮችና እርምጃዎች")
+    notes = notes_table(week)
+    if notes.empty:
+        st.info("በዚህ ሳምንት የተመዘገበ ችግር ወይም እርምጃ የለም።")
+    else:
+        st.table(notes.set_index("ቀን"))
     st.download_button("Download Excel", to_excel(tables, status, week),
                        f"Weekly_Report_{start}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
