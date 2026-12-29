@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import altair as alt  # installed together with Streamlit
 import pandas as pd
 import streamlit as st
 
@@ -471,15 +472,415 @@ def report_page():
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+# ---------- analytics ----------
+def ratio(a, b, factor=1):
+    """a / b * factor, or None when there is nothing to divide by."""
+    return a / b * factor if b else None
+
+
+def enrich(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(entry=df.entry_flow + df.entry_manual,
+                     exit=df.exit_flow + df.exit_manual,
+                     revenue=df.rev_system + df.rev_manual)
+
+
+def station_summary(data: pd.DataFrame, stations: list, start: date, end: date) -> pd.DataFrame:
+    """One row per station for start..end. `data` holds all history of those stations."""
+    days = (end - start).days + 1
+    now = enrich(data[(data.day >= start) & (data.day <= end)])
+    rows = {}
+    for s in stations:
+        d = now[now.station == s].sort_values("day")
+        revenue, entry, leaving = d.revenue.sum(), d.entry.sum(), d["exit"].sum()
+
+        meter = d.hour_meter.dropna()
+        earlier = data[(data.station == s) & (data.day < start)].hour_meter.dropna()
+        first = earlier.max() if len(earlier) else (meter.iloc[0] if len(meter) else None)
+        hours = meter.max() - first if len(meter) else None
+
+        # km per litre: distance from first to last fill, using the fuel added after the first
+        fills = d[(d.service_fuel > 0) & d.odometer.notna()]
+        km = fills.odometer.iloc[-1] - fills.odometer.iloc[0] if len(fills) > 1 else None
+        litres_after_first = fills.service_fuel.iloc[1:].sum()
+
+        rows[s] = {
+            "Days reported": len(d),
+            "Days reported %": ratio(len(d), days, 100),
+            "Revenue": revenue,
+            "Average daily revenue": ratio(revenue, len(d)),
+            "Best day revenue": d.revenue.max() if len(d) else None,
+            "Lowest day revenue": d.revenue.min() if len(d) else None,
+            "Manual revenue": d.rev_manual.sum(),
+            "Manual revenue %": ratio(d.rev_manual.sum(), revenue, 100),
+            "Entry vehicles": entry,
+            "Exit vehicles": leaving,
+            "Exit minus entry": leaving - entry,
+            "Manual traffic %": ratio((d.entry_manual + d.exit_manual).sum(), entry + leaving, 100),
+            "Revenue per exit vehicle": ratio(revenue, leaving),
+            "Entry vehicles per paper": ratio(d.entry_flow.sum(), d.paper_entry.sum()),
+            "Exit vehicles per paper": ratio(d.exit_flow.sum(), d.paper_exit.sum()),
+            "Generator fuel (L)": d.gen_fuel.sum(),
+            "Generator hours": hours,
+            "Fuel filled per generator hour (L)": ratio(d.gen_fuel.sum(), hours) if hours else None,
+            "Service fuel (L)": d.service_fuel.sum(),
+            "Km between first and last fill": km,
+            "Km per litre": ratio(km, litres_after_first) if km is not None else None,
+        }
+    t = pd.DataFrame.from_dict(rows, orient="index").apply(pd.to_numeric)
+    t.insert(3, "Revenue share %", t.Revenue / t.Revenue.sum() * 100 if t.Revenue.sum() else None)
+    return t.round(2)
+
+
+def unusual_days(now: pd.DataFrame, threshold: int) -> pd.DataFrame:
+    """Reports far from that station's usual (median) day, or that look inconsistent."""
+    found = []
+    for s, d in enrich(now).groupby("station"):
+        usual = {c: d[c].median() for c in ["revenue", "entry", "exit"]}
+        for r in d.to_dict("records"):
+            notes = []
+            if len(d) >= 7:  # too few days give no reliable "usual"
+                for c in usual:
+                    if usual[c] and abs(r[c] / usual[c] - 1) * 100 >= threshold:
+                        notes.append(f"{c} {(r[c] / usual[c] - 1) * 100:+.0f}% from usual")
+            if r["exit"] > 0 and r["revenue"] == 0:
+                notes.append("vehicles left but no revenue")
+            if r["revenue"] > 0 and r["exit"] == 0:
+                notes.append("revenue but no exit vehicles")
+            if notes:
+                found.append({"Date": r["day"], "Station": s, "Revenue": r["revenue"],
+                              "Entry": r["entry"], "Exit": r["exit"], "What to check": "; ".join(notes),
+                              "Manager": r["manager"], "Remarks": r["remarks"]})
+    cols = ["Date", "Station", "Revenue", "Entry", "Exit", "What to check", "Manager", "Remarks"]
+    return pd.DataFrame(found, columns=cols).sort_values(["Date", "Station"])
+
+
+def missing_days(now: pd.DataFrame, stations: list, start: date, end: date) -> pd.DataFrame:
+    sent = set(zip(now.station, now.day))
+    days = [start + timedelta(i) for i in range((end - start).days + 1)]
+    return pd.DataFrame([(d, s) for d in days for s in stations if (s, d) not in sent],
+                        columns=["Date", "Station"])
+
+
+def key_findings(summary, now, change, missing, unusual) -> list:
+    lines = []
+    total = summary.Revenue.sum()
+    text = f"Total revenue is **{total:,.0f}** from **{summary['Exit vehicles'].sum():,.0f}** exit vehicles."
+    if change is not None:
+        text += f" Revenue is **{abs(change):.1f}% {'up' if change >= 0 else 'down'}** on the previous period."
+    lines.append(text)
+    active = summary[summary["Days reported"] > 0]
+    if len(active) > 1 and total:
+        top, low = active.Revenue.idxmax(), active.Revenue.idxmin()
+        lines.append(f"**{top}** earns the most ({active.loc[top, 'Revenue share %']:.0f}% of revenue); "
+                     f"**{low}** earns the least ({active.loc[low, 'Revenue share %']:.0f}%).")
+    by_day = enrich(now).groupby("day").revenue.sum()
+    full = now.groupby("day").station.nunique() == len(summary)  # only days everyone reported
+    by_day = by_day[full]
+    if len(by_day) > 1:
+        lines.append(f"Highest day with all stations reported: **{by_day.idxmax():%a %d %b}** "
+                     f"({by_day.max():,.0f}). Lowest: **{by_day.idxmin():%a %d %b}** ({by_day.min():,.0f}).")
+    manual = ratio(summary["Manual revenue"].sum(), total, 100)
+    if manual is not None:
+        lines.append(f"Manual collection is **{manual:.1f}%** of revenue.")
+    if len(missing):
+        worst = missing.Station.value_counts()
+        lines.append(f"**{len(missing)} station-days are missing**, most from **{worst.index[0]}** "
+                     f"({worst.iloc[0]}). Totals are understated.")
+    if len(unusual):
+        lines.append(f"**{len(unusual)} reports** need checking. See the Exceptions tab.")
+    return lines
+
+
+# ---------- charts ----------
+def pie_chart(title: str, values: dict, hole: int = 65):
+    """Donut chart (hole=0 gives a full pie) with percentage labels."""
+    st.markdown(f"**{title}**")
+    d = pd.DataFrame({"Name": list(values), "Value": [float(v) for v in values.values()]})
+    total = d.Value.sum()
+    if not total:
+        st.caption("Nothing to show yet.")
+        return
+    d["Share"] = d.Value / total
+    d["Label"] = [f"{x:.0%}" if x >= 0.03 else "" for x in d.Share]  # tiny slices would overlap
+    d["Order"] = range(len(d))
+    base = alt.Chart(d).encode(
+        theta=alt.Theta("Value:Q", stack=True),
+        order=alt.Order("Order:Q"),
+        color=alt.Color("Name:N", sort=list(values), title=None),
+        tooltip=["Name:N", alt.Tooltip("Value:Q", format=",.0f"), alt.Tooltip("Share:Q", format=".1%")])
+    st.altair_chart((base.mark_arc(innerRadius=hole, outerRadius=115)
+                     + base.mark_text(radius=137, fontSize=13).encode(text="Label:N")).properties(height=300))
+
+
+def ranked_chart(series: pd.Series, title: str):
+    """Horizontal bars, largest first, with the value written on each."""
+    d = pd.DataFrame({"Station": series.index, "Value": series.values})
+    base = alt.Chart(d).encode(
+        y=alt.Y("Station:N", sort="-x", title=None),
+        x=alt.X("Value:Q", title=title),
+        tooltip=["Station:N", alt.Tooltip("Value:Q", format=",.0f")])
+    st.altair_chart(base.mark_bar() + base.mark_text(align="left", dx=4).encode(
+        text=alt.Text("Value:Q", format=",.0f")))
+
+
+def trend_chart(revenue: pd.Series, group: str):
+    """Revenue bars with a moving-average line."""
+    window = {"Day": 7, "Week": 4, "Month": 3}[group]
+    name = f"{window}-{group.lower()} average"
+    d = pd.DataFrame({"Period": revenue.index.astype(str), "Revenue": revenue.values,
+                      "Average": revenue.rolling(window, min_periods=1).mean().values})
+    base = alt.Chart(d).encode(x=alt.X("Period:O", title=None))
+    bars = base.mark_bar(opacity=0.6).encode(
+        y=alt.Y("Revenue:Q", title="Revenue"),
+        tooltip=["Period:O", alt.Tooltip("Revenue:Q", format=",.0f")])
+    line = base.mark_line(color="#d62728", point=True, strokeWidth=3).encode(
+        y="Average:Q", tooltip=["Period:O", alt.Tooltip("Average:Q", format=",.0f", title=name)])
+    st.altair_chart(bars + line)
+    st.caption(f"Bars: revenue. Red line: {name}.")
+
+
+def area_chart(by_station: pd.DataFrame):
+    d = by_station.reset_index().melt("period", var_name="Station", value_name="Revenue").dropna()
+    d["period"] = d.period.astype(str)
+    st.altair_chart(alt.Chart(d).mark_area(opacity=0.8, point=True).encode(
+        x=alt.X("period:O", title=None), y=alt.Y("Revenue:Q", stack=True), color="Station:N",
+        tooltip=["period:O", "Station:N", alt.Tooltip("Revenue:Q", format=",.0f")]))
+
+
+def revenue_heatmap(detail: pd.DataFrame):
+    """Each station's days coloured against its own best day, so small stations still show."""
+    d = detail[["day", "station", "revenue"]].copy()
+    d["day"] = d.day.astype(str)
+    best = d.groupby("station").revenue.transform("max")
+    d["strength"] = d.revenue / best.where(best != 0) * 100
+    st.altair_chart(alt.Chart(d).mark_rect().encode(
+        x=alt.X("day:O", title=None), y=alt.Y("station:N", title=None),
+        color=alt.Color("strength:Q", title="% of best day", scale=alt.Scale(scheme="blues")),
+        tooltip=["day:O", "station:N", alt.Tooltip("revenue:Q", format=",.0f")]))
+
+
+def box_chart(detail: pd.DataFrame):
+    d = detail[["station", "revenue"]]
+    st.altair_chart(alt.Chart(d).mark_boxplot(size=35).encode(
+        x=alt.X("station:N", title=None), y=alt.Y("revenue:Q", title="Daily revenue"),
+        color=alt.Color("station:N", legend=None)))
+
+
+def scatter_chart(detail: pd.DataFrame):
+    d = detail[["day", "station", "exit", "revenue"]].copy()
+    d["day"] = d.day.astype(str)
+    st.altair_chart(alt.Chart(d).mark_circle(size=80, opacity=0.7).encode(
+        x=alt.X("exit:Q", title="Exit vehicles", scale=alt.Scale(zero=False)),
+        y=alt.Y("revenue:Q", title="Revenue", scale=alt.Scale(zero=False)),
+        color="station:N",
+        tooltip=["day:O", "station:N", "exit:Q", alt.Tooltip("revenue:Q", format=",.0f")]).interactive())
+
+
+def reporting_heatmap(now: pd.DataFrame, stations: list, start: date, end: date):
+    sent = set(zip(now.station, now.day))
+    days = [start + timedelta(i) for i in range((end - start).days + 1)]
+    d = pd.DataFrame([(str(day), s, "Reported" if (s, day) in sent else "Missing")
+                      for day in days for s in stations], columns=["Day", "Station", "Status"])
+    st.altair_chart(alt.Chart(d).mark_rect(stroke="white").encode(
+        x=alt.X("Day:O", title=None), y=alt.Y("Station:N", title=None),
+        color=alt.Color("Status:N", title=None, scale=alt.Scale(
+            domain=["Reported", "Missing"], range=["#2ca02c", "#e45756"])),
+        tooltip=["Day:O", "Station:N", "Status:N"]))
+
+
+def analysis_excel(sheets: dict) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xl:
+        for name, table in sheets.items():
+            table.to_excel(xl, sheet_name=name)
+        for ws in xl.book.worksheets:
+            for col in ws.columns:
+                ws.column_dimensions[col[0].column_letter].width = 24
+            for row in ws.iter_rows():
+                for cell in row:
+                    if isinstance(cell.value, str) and cell.value.startswith("="):
+                        cell.data_type = "s"  # typed text must never run as a formula
+    return buf.getvalue()
+
+
+def analytics_page():
+    st.header("Analytics")
+    a, b, c = st.columns(3)
+    period = a.date_input("Period", (TODAY - timedelta(29), TODAY), max_value=TODAY)
+    stations = b.multiselect("Stations", STATIONS, default=STATIONS)
+    group = c.radio("Group trends by", ["Day", "Week", "Month"], horizontal=True)
+    if len(period) != 2 or not stations:
+        st.info("Choose a start date, an end date and at least one station.")
+        return
+    start, end = period
+    days = (end - start).days + 1
+    prev_start, prev_end = start - timedelta(days), start - timedelta(1)
+
+    data = load()
+    data = data[data.station.isin(stations)]
+    now = data[(data.day >= start) & (data.day <= end)]
+    before = data[(data.day >= prev_start) & (data.day <= prev_end)]
+    if now.empty:
+        st.info("No reports in this period yet.")
+        return
+
+    summary = station_summary(data, stations, start, end)
+    earlier = station_summary(data, stations, prev_start, prev_end)
+    # compare only when both periods have the same station-days, otherwise the change misleads
+    comparable = set(zip(now.station, now.day)) == {
+        (s, d + timedelta(days)) for s, d in zip(before.station, before.day)}
+
+    def change(column, station=None):
+        new = summary.loc[station, column] if station else summary[column].sum()
+        old = earlier.loc[station, column] if station else earlier[column].sum()
+        return (new / old - 1) * 100 if comparable and old else None
+
+    def card(box, label, value, pct=None):
+        box.metric(label, value, None if pct is None else f"{pct:+.1f}%")
+
+    detail = enrich(now)
+    dates = pd.to_datetime(detail.day)
+    if group == "Week":
+        detail["period"] = (dates - pd.to_timedelta(dates.dt.dayofweek, unit="D")).dt.date
+    elif group == "Month":
+        detail["period"] = dates.dt.strftime("%Y-%m")
+    else:
+        detail["period"] = detail.day
+    trend = detail.groupby("period")[["revenue", "rev_system", "rev_manual", "entry", "exit"]].sum()
+    by_station = detail.pivot_table(index="period", columns="station", values="revenue", aggfunc="sum")
+
+    missing = missing_days(now, stations, start, end)
+    threshold = st.slider("Flag a day when it differs from the station's usual by (%)", 10, 100, 30, 5)
+    unusual = unusual_days(now, threshold)
+
+    st.subheader("Key findings")
+    for line in key_findings(summary, now, change("Revenue"), missing, unusual):
+        st.markdown(f"- {line}")
+    if not comparable:
+        st.caption("No change figures: the previous period does not have matching reports.")
+
+    overview, revenue_tab, traffic, station_tab, operations, exceptions = st.tabs(
+        ["Overview", "Revenue", "Traffic", "Station detail", "Operations", "Exceptions"])
+
+    with overview:
+        boxes = st.columns(4)
+        for box, column in zip(boxes, ["Revenue", "Entry vehicles", "Exit vehicles"]):
+            card(box, column, f"{summary[column].sum():,.0f}", change(column))
+        card(boxes[3], "Days reported", f"{ratio(len(now), days * len(stations), 100):.0f}%")
+        st.subheader(f"Revenue by {group.lower()}")
+        trend_chart(trend.revenue, group)
+        left, right = st.columns(2)
+        with left:
+            pie_chart("Revenue share by station", summary.Revenue.to_dict())
+        with right:
+            pie_chart("System and manual revenue", {
+                "System": trend.rev_system.sum(), "Manual": trend.rev_manual.sum()}, hole=0)
+        st.subheader("All stations compared")
+        st.dataframe(summary.T)
+
+    with revenue_tab:
+        st.subheader("Revenue by station")
+        ranked_chart(summary.Revenue, "Revenue")
+        st.subheader("Trend for each station (stacked area)")
+        area_chart(by_station)
+        st.subheader("Heatmap: strong and weak days")
+        revenue_heatmap(detail)
+        st.subheader("Spread of daily revenue (box plot)")
+        box_chart(detail)
+        st.subheader("System and manual collection")
+        st.bar_chart(trend[["rev_system", "rev_manual"]].rename(
+            columns={"rev_system": "System", "rev_manual": "Manual"}))
+        st.subheader("Average revenue by weekday")
+        weekday = detail.groupby(["station", dates.dt.dayofweek]).revenue.mean().unstack(0)
+        names = ["1 Mon", "2 Tue", "3 Wed", "4 Thu", "5 Fri", "6 Sat", "7 Sun"]
+        weekday = weekday.rename(index=dict(enumerate(names))).round(0)
+        st.dataframe(weekday)
+        st.subheader("Running total")
+        st.line_chart(trend.revenue.cumsum())
+
+    with traffic:
+        st.subheader("Entry and exit vehicles")
+        st.line_chart(trend[["entry", "exit"]])
+        st.subheader("Traffic by station")
+        st.bar_chart(summary[["Entry vehicles", "Exit vehicles"]], stack=False)
+        left, right = st.columns(2)
+        with left:
+            pie_chart("Entry vehicles by station", summary["Entry vehicles"].to_dict())
+        with right:
+            pie_chart("Exit vehicles by station", summary["Exit vehicles"].to_dict())
+        st.subheader("Exit vehicles against revenue (each dot is one report)")
+        scatter_chart(detail)
+        st.dataframe(summary[["Entry vehicles", "Exit vehicles", "Exit minus entry",
+                              "Manual traffic %", "Revenue per exit vehicle"]])
+
+    with station_tab:
+        s = st.selectbox("Station", stations, key="detail-station")
+        boxes = st.columns(4)
+        for box, column in zip(boxes, ["Revenue", "Entry vehicles", "Exit vehicles"]):
+            card(box, column, f"{summary.loc[s, column]:,.0f}", change(column, s))
+        card(boxes[3], "Days reported", f"{summary.loc[s, 'Days reported %']:.0f}%")
+        d = detail[detail.station == s].sort_values("day")
+        if d.empty:
+            st.info(f"{s} has no reports in this period.")
+        else:
+            per_day = d.set_index("day")
+            network = detail.groupby("day").revenue.mean()
+            st.subheader("Daily revenue against the average of selected stations")
+            st.line_chart(pd.DataFrame({s: per_day.revenue, "Station average": network}))
+            st.subheader("Daily traffic")
+            st.line_chart(per_day[["entry", "exit"]])
+            left, right = st.columns(2)
+            with left:
+                pie_chart(f"{s}: system and manual revenue",
+                          {"System": d.rev_system.sum(), "Manual": d.rev_manual.sum()})
+            with right:
+                pie_chart(f"{s}: entry and exit vehicles",
+                          {"Entry": d.entry.sum(), "Exit": d["exit"].sum()}, hole=0)
+            st.subheader("Every report")
+            st.dataframe(d[["day", "entry", "exit", "rev_system", "rev_manual", "revenue",
+                            "paper_entry", "paper_exit", "gen_fuel", "hour_meter",
+                            "service_fuel", "odometer", "manager", "remarks"]], hide_index=True)
+
+    with operations:
+        st.subheader("Paper, generator and service fuel")
+        st.dataframe(summary[["Entry vehicles per paper", "Exit vehicles per paper",
+                              "Generator fuel (L)", "Generator hours",
+                              "Fuel filled per generator hour (L)", "Service fuel (L)",
+                              "Km between first and last fill", "Km per litre"]])
+        st.caption("Fuel per hour and km per litre are estimates based on fills, so they are "
+                   "only meaningful over several fills.")
+        st.bar_chart(summary[["Generator fuel (L)", "Service fuel (L)"]], stack=False)
+
+    with exceptions:
+        st.subheader(f"Reports to check ({len(unusual)})")
+        st.dataframe(unusual, hide_index=True)
+        st.subheader("Reporting calendar")
+        reporting_heatmap(now, stations, start, end)
+        st.subheader(f"Missing reports ({len(missing)})")
+        st.dataframe(missing, hide_index=True)
+        st.subheader("Manager remarks")
+        st.dataframe(detail[detail.remarks.fillna("") != ""][["day", "station", "manager", "remarks"]],
+                     hide_index=True)
+
+    st.download_button(
+        "Download full analysis (Excel)",
+        analysis_excel({"Station summary": summary, "Trend": trend, "By station": by_station,
+                        "Weekday": weekday, "To check": unusual, "Missing": missing}),
+        f"Analysis_{start}_to_{end}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 def main():
     st.set_page_config(page_title="Station Reports", layout="wide")
     user = login()
     name, station = user["name"], user["station"]
     if station is None:  # admin
         page = st.sidebar.radio(
-            "Page", ["Weekly report", "Open / close reports", "Enter for a station", "Users"])
+            "Page", ["Weekly report", "Analytics", "Open / close reports", "Enter for a station", "Users"])
         if page == "Weekly report":
             report_page()
+        elif page == "Analytics":
+            analytics_page()
         elif page == "Open / close reports":
             lock_page()
         elif page == "Users":
